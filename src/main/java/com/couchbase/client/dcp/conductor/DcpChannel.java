@@ -229,10 +229,15 @@ public class DcpChannel extends AbstractStateMachine<LifecycleState> {
               // clear the stream buffer to prevent duplicate (potentially obsolete) events.
               // See also: DcpChannelControlHandler.filterDcpStreamEndMessage() which
               // does something similar.
+              //
+              // Only clear events that arrived over this connection. streamIsOpen can still be
+              // set for a partition that has since moved to another node (a dropped connection
+              // gets no stream end), and the buffer holds that node's events for the partition.
               if (env.persistencePollingEnabled()) {
+                final Channel closedChannel = future.channel();
                 for (int vbid = 0; vbid < streamIsOpen.length(); vbid++) {
                   if (streamIsOpen.get(vbid)) {
-                    env.streamEventBuffer().clear(vbid);
+                    env.streamEventBuffer().clear(vbid, closedChannel);
                   }
                 }
               }

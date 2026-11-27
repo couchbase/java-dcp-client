@@ -124,4 +124,11 @@ public class ChannelFlowControllerImpl implements ChannelFlowController {
       throw (RuntimeException) t;
     }
   }
+
+  /**
+   * Returns true if this flow controller belongs to the given connection.
+   */
+  public boolean isFor(Channel channel) {
+    return this.channel == channel;
+  }
 }

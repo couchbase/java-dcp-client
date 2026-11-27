@@ -57,7 +57,7 @@ public class DcpChannelControlHandler implements ControlEventHandler {
 
       if (dcpChannel.env.persistencePollingEnabled()) {
         // stream event buffer will publish event at appropriate time
-        dcpChannel.env.streamEventBuffer().onStreamEnd(event);
+        dcpChannel.env.streamEventBuffer().onStreamEnd(event, flowController);
       } else {
         eventBus.publish(event);
       }

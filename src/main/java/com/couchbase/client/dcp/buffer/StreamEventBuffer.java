@@ -17,6 +17,7 @@
 package com.couchbase.client.dcp.buffer;
 
 import com.couchbase.client.core.deps.io.netty.buffer.ByteBuf;
+import com.couchbase.client.core.deps.io.netty.channel.Channel;
 import com.couchbase.client.dcp.ControlEventHandler;
 import com.couchbase.client.dcp.DataEventHandler;
 import com.couchbase.client.dcp.core.event.EventBus;
@@ -31,6 +32,7 @@ import com.couchbase.client.dcp.message.MessageUtil;
 import com.couchbase.client.dcp.message.RollbackMessage;
 import com.couchbase.client.dcp.message.StreamEndReason;
 import com.couchbase.client.dcp.transport.netty.ChannelFlowController;
+import com.couchbase.client.dcp.transport.netty.ChannelFlowControllerImpl;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,6 +42,7 @@ import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Queue;
+import java.util.function.Predicate;
 
 import static com.couchbase.client.dcp.buffer.StreamEventBuffer.BufferedEvent.Type.CONTROL;
 import static com.couchbase.client.dcp.buffer.StreamEventBuffer.BufferedEvent.Type.DATA;
@@ -70,12 +73,22 @@ public class StreamEventBuffer implements DataEventHandler, ControlEventHandler 
       this.type = type;
     }
 
-    static BufferedEvent streamEnd(final long seqno) {
-      return new BufferedEvent(seqno, null, null, STREAM_END_OK);
+    static BufferedEvent streamEnd(final long seqno, final ChannelFlowController flowController) {
+      return new BufferedEvent(seqno, null, flowController, STREAM_END_OK);
+    }
 
+    /**
+     * Returns true if this event arrived over the given connection.
+     */
+    boolean arrivedOver(final Channel connection) {
+      return flowController instanceof ChannelFlowControllerImpl
+          && ((ChannelFlowControllerImpl) flowController).isFor(connection);
     }
 
     void discard() {
+      if (event == null) {
+        return; // a stream end; nothing to ack or release
+      }
       try {
         flowController.ack(event);
       } catch (Throwable t) {
@@ -146,13 +159,32 @@ public class StreamEventBuffer implements DataEventHandler, ControlEventHandler 
     }
   }
 
+  /**
+   * @deprecated use {@link #onStreamEnd(StreamEndEvent, ChannelFlowController)}, which keeps buffered events
+   * that arrived over other connections.
+   */
+  @Deprecated
   public void onStreamEnd(StreamEndEvent event) {
+    onStreamEnd(event, null);
+  }
+
+  /**
+   * @param flowController the flow controller of the connection the stream end arrived over,
+   * or null to treat every buffered event for the partition as belonging to the stream that ended.
+   */
+  public void onStreamEnd(StreamEndEvent event, ChannelFlowController flowController) {
     final Deque<BufferedEvent> queue = partitionQueues.get(event.partition());
     synchronized (queue) {
       if (event.reason() != StreamEndReason.OK) {
         // Conductor.maybeMovePartition() will restart the stream from what it thinks is the current state.
-        // Buffered events are not reflected in the session state, so clear the buffer.
-        clear(event.partition());
+        // Buffered events are not reflected in the session state, so discard the ended stream's events.
+        // Keep events that arrived over another connection: they belong to a different stream for this
+        // partition, which carries on past them, so discarding them would lose them for good.
+        if (flowController == null) {
+          clear(event.partition());
+        } else {
+          clearMatching(event.partition(), buffered -> buffered.flowController == flowController);
+        }
 
         eventBus.publish(event);
         return;
@@ -170,7 +202,7 @@ public class StreamEventBuffer implements DataEventHandler, ControlEventHandler 
       // Stream end events don't have sequence numbers. Fake it by assigning the same
       // seqno as the last event in the queue, so it will be propagated at the same time.
       long fakeSeqno = queue.peekLast().seqno;
-      queue.add(BufferedEvent.streamEnd(fakeSeqno));
+      queue.add(BufferedEvent.streamEnd(fakeSeqno, flowController));
     }
   }
 
@@ -185,13 +217,35 @@ public class StreamEventBuffer implements DataEventHandler, ControlEventHandler 
    * Discard all buffered events in the given vbucket.
    */
   public void clear(final int vbucket) {
+    clearMatching(vbucket, buffered -> true);
+  }
+
+  /**
+   * Discard the buffered events in the given vbucket that arrived over the given connection.
+   * <p>
+   * Events that arrived over other connections are kept. During a rebalance a partition's stream can move
+   * to another node while the old node's connection is still closing and reconnecting. Discarding every
+   * event for the partition then throws away events from the stream on the new node, and since that stream
+   * carries on past them, they are never delivered.
+   */
+  public void clear(final int vbucket, final Channel connection) {
+    clearMatching(vbucket, buffered -> buffered.arrivedOver(connection));
+  }
+
+  private void clearMatching(final int vbucket, final Predicate<BufferedEvent> shouldDiscard) {
     final Queue<BufferedEvent> queue = partitionQueues.get(vbucket);
     synchronized (queue) {
-      LOGGER.debug("Clearing stream event buffer for partition {}", vbucket);
-      for (BufferedEvent bufferedEvent : queue) {
-        bufferedEvent.discard();
+      int discarded = 0;
+      for (Iterator<BufferedEvent> i = queue.iterator(); i.hasNext(); ) {
+        final BufferedEvent bufferedEvent = i.next();
+        if (shouldDiscard.test(bufferedEvent)) {
+          bufferedEvent.discard();
+          i.remove();
+          discarded++;
+        }
       }
-      queue.clear();
+      LOGGER.debug("Cleared stream event buffer for partition {}: discarded {} events, kept {}",
+          vbucket, discarded, queue.size());
     }
   }
 
